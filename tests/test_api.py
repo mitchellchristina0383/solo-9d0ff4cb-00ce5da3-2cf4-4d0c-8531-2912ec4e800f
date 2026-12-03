@@ -104,6 +104,7 @@ def test_plug_failure_keeps_cord_unplugged_and_replans():
     assert "A3" in body["state"]["blocked_sockets"]
     assert body["solvable"] is False
     assert any("A3" in b for b in body["blockers"])
+    assert any("标记为不可用" in b for b in body["blockers"])
 
     # 解除标记后恢复可行并执行到底
     resp = client.post(f"/scenarios/{sid}/clear-block", json={"socket_id": "A3"})
@@ -183,3 +184,69 @@ def test_validation_endpoint_errors():
 
 def test_unknown_scenario_404():
     assert client.get("/scenarios/nope").status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# 功率验算复用：重排响应报出本轮实际验算次数，跨轮/手动偏离/失败/解除标记均复用
+# ---------------------------------------------------------------------------
+
+def test_replan_reports_power_checks_and_reuses():
+    data = create_scenario(transit_payload())
+    sid = data["scenario_id"]
+    assert data["power_checks_performed"] > 0
+    assert data["power_checks_reused"] == 0
+
+    # 同一实际接线重排：不再做任何拔插功率验算，全部复用
+    again = client.post(f"/scenarios/{sid}/replan").json()
+    assert again["power_checks_performed"] == 0
+    assert again["power_checks_reused"] > 0
+    assert again["plan"] == data["plan"]
+
+    # 逐步执行后重排：新起点，但搜索中重复遇到的动作仍复用
+    first = client.post(f"/scenarios/{sid}/advance", json={"success": True}).json()
+    assert first["power_checks_performed"] >= 0
+    assert first["power_checks_reused"] > 0
+    assert "power_checks_performed" in first
+
+
+def test_manual_deviation_reuses_power_checks():
+    data = create_scenario(transit_payload())
+    sid = data["scenario_id"]
+    body = client.post(
+        f"/scenarios/{sid}/actions", json={"type": "unplug", "cord": "s1-moving"}
+    ).json()
+    assert body["solvable"] is True
+    assert body["state"]["locations"]["s1-moving"] is None
+    # 计划第一步已被规划器验算过，手动施加后重排应命中复用
+    assert body["power_checks_reused"] > 0
+    assert len(body["plan"]) == 5
+
+
+def test_plug_failure_and_clear_block_report_reuse():
+    data = create_scenario(transit_payload())
+    sid = data["scenario_id"]
+    client.post(f"/scenarios/{sid}/advance", json={"success": True})
+    failed = client.post(f"/scenarios/{sid}/advance", json={"success": False}).json()
+    assert failed["solvable"] is False
+    # 插入 A3 失败已在首轮验算过；失败重排走同一起点，复用已有功率验算
+    assert failed["power_checks_performed"] == 0
+    assert failed["power_checks_reused"] > 0
+
+    cleared = client.post(f"/scenarios/{sid}/clear-block", json={"socket_id": "A3"}).json()
+    assert cleared["solvable"] is True
+    assert cleared["power_checks_performed"] == 0
+    assert cleared["power_checks_reused"] > 0
+    assert len(cleared["plan"]) == 5
+
+
+def test_different_scenarios_keep_separate_power_configs():
+    a = create_scenario(transit_payload())
+    b = create_scenario(transit_payload(la=900))
+    # 两个场景各自首轮都要实际验算，不共享缓存
+    assert a["power_checks_performed"] > 0
+    assert b["power_checks_performed"] > 0
+    # 各自重排时才复用自己配置下的结果
+    ra = client.post(f"/scenarios/{a['scenario_id']}/replan").json()
+    rb = client.post(f"/scenarios/{b['scenario_id']}/replan").json()
+    assert ra["power_checks_performed"] == 0 and ra["power_checks_reused"] > 0
+    assert rb["power_checks_performed"] == 0 and rb["power_checks_reused"] > 0

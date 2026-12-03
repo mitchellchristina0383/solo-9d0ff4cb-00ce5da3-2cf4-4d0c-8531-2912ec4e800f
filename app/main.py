@@ -15,11 +15,12 @@ from pydantic import BaseModel, Field
 
 from .planner import (
     CordSpec,
+    PlanCache,
     ScenarioSpec,
     ValidationError,
     check_plug,
     check_unplug,
-    make_plan,
+    make_plan_detailed,
     pdu_loads,
     validate_spec,
 )
@@ -168,15 +169,22 @@ def _snapshot(record: dict) -> dict:
 
 
 def _replan(record: dict) -> dict:
+    """按实际接线重排；同一场景跨轮复用已做的拔插功率验算。"""
     spec: ScenarioSpec = record["spec"]
     blocked = frozenset(record["blocked"])
-    steps, blockers = make_plan(spec, record["locations"], blocked)
+    steps, blockers, performed, reused = make_plan_detailed(
+        spec, record["locations"], blocked, record["power_cache"]
+    )
     record["plan"] = steps
     record["blockers"] = blockers
+    record["last_performed"] = performed
+    record["last_reused"] = reused
     return {
         "solvable": blockers is None,
         "plan": steps,
         "blockers": blockers or [],
+        "power_checks_performed": performed,  # 本轮规划实际做的拔插功率验算次数
+        "power_checks_reused": reused,        # 本轮命中并复用的功率验算次数
         "state": _snapshot(record),
     }
 
@@ -203,6 +211,7 @@ def create_scenario(payload: ScenarioIn):
         "history": [],
         "plan": [],
         "blockers": None,
+        "power_cache": PlanCache(),
     }
     store.put(scenario_id, record)
     result = _replan(record)
@@ -218,12 +227,18 @@ def get_scenario(scenario_id: str):
 
 @app.get("/scenarios/{scenario_id}/plan", tags=["规划"])
 def get_plan(scenario_id: str):
-    """查看当前规划（若此前插入失败，已是重排后的方案）。"""
+    """查看当前规划（若此前插入失败，已是重排后的方案）。
+
+    `power_checks_performed` / `power_checks_reused` 是生成该方案那一轮
+    规划实际做/复用的拔插功率验算次数。
+    """
     record = store.get(scenario_id)
     return {
         "solvable": record["blockers"] is None,
         "plan": record["plan"],
         "blockers": record["blockers"] or [],
+        "power_checks_performed": record.get("last_performed", 0),
+        "power_checks_reused": record.get("last_reused", 0),
     }
 
 
@@ -258,10 +273,15 @@ async def advance(scenario_id: str, payload: AdvanceIn):
 
         if payload.success:
             if action["type"] == "unplug":
-                err = check_unplug(spec, record["locations"], action["cord"])
+                err = check_unplug(spec, record["locations"], action["cord"], record["power_cache"])
             else:
                 err = check_plug(
-                    spec, record["locations"], action["cord"], action["socket"], frozenset(record["blocked"])
+                    spec,
+                    record["locations"],
+                    action["cord"],
+                    action["socket"],
+                    frozenset(record["blocked"]),
+                    record["power_cache"],
                 )
             if err is not None:
                 raise HTTPException(status_code=409, detail=f"动作已不再合法（接线可能已被手动改动）：{err}")
@@ -322,11 +342,13 @@ async def manual_action(scenario_id: str, payload: ActionIn):
         spec: ScenarioSpec = record["spec"]
         blocked = frozenset(record["blocked"])
         if payload.type == "unplug":
-            err = check_unplug(spec, record["locations"], payload.cord)
+            err = check_unplug(spec, record["locations"], payload.cord, record["power_cache"])
         else:
             if not payload.socket:
                 raise HTTPException(status_code=422, detail="插入动作必须提供 socket。")
-            err = check_plug(spec, record["locations"], payload.cord, payload.socket, blocked)
+            err = check_plug(
+                spec, record["locations"], payload.cord, payload.socket, blocked, record["power_cache"]
+            )
         if err is not None:
             raise HTTPException(status_code=409, detail=err)
 

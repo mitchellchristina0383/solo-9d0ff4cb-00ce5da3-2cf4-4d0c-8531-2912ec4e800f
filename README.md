@@ -21,6 +21,18 @@
 规划采用对“接线状态空间”的 BFS：节点是 `每根线 → 插口/手持` 的映射，边是合法的
 拔/插动作。BFS 天然给出**步数最少**的方案；规模上限为 4 台（8 根线），状态空间很小。
 
+### 功率验算复用
+
+- 每次重排都从**当前实际接线**出发；不沿用上一轮的搜索进度。
+- 同一场景内，搜索途中遇到**同一份接线上的同一拔插动作**时，直接复用该动作已做的
+  功率验算（动作合法性判定），不再重复计算负载。逐步执行、手动偏离、插入失败、
+  解除标记后都会命中此前做过的验算。
+- 缓存键包含完整功率配置（PDU 上限、插口归属、服务器功率）：**各场景按自己的
+  功率配置计算**，不同场景即使接线相同也不互相复用结论。
+- 每次重排响应都带 `power_checks_performed`（本轮规划**实际**做了几次拔插功率验算）
+  与 `power_checks_reused`（本轮命中复用的次数）。只做结构检查（如插口被标记、
+  插口被占用、会断电）的动作不计入功率验算次数。
+
 ## 目录结构
 
 ```
@@ -44,14 +56,19 @@ docker compose up --build
 
 ## 在 /docs 里演示完整改线
 
-1. `POST /scenarios` 粘贴下面的示例（见“示例场景”），返回首次规划与 6 步顺序。
+1. `POST /scenarios` 粘贴下面的示例（见“示例场景”），返回首次规划与 6 步顺序；
+   响应里的 `power_checks_performed` 是本轮实际做的拔插功率验算次数（首轮无复用）。
 2. 反复调用 `POST /scenarios/{id}/advance`：
-   - 成功执行传 `{"success": true}`；
+   - 成功执行传 `{"success": true}`；响应会给出本轮重排实际验算/复用的次数，
+     通常 `power_checks_performed` 为 0（此前已算过）而 `power_checks_reused` 大于 0；
    - 第二步会要求把线插入中转口 `A3`，此时传 `{"success": false}`，
      可看到线仍未接上、`A3` 被标记、方案变为无解并给出卡点。
 3. 调 `POST /scenarios/{id}/clear-block` 解除 `A3` 标记，恢复可行方案。
-4. 继续 `advance` 直到 `goal_reached=true`。
-5. `GET /scenarios/{id}` 随时查看实际接线、各 PDU 负载与执行历史。
+4. 想演示“手动偏离计划”：新开一个场景后调 `POST /scenarios/{id}/actions`，
+   例如 `{"type": "unplug", "cord": "s1-moving"}`（等价于先做了第 1 步），
+   响应同样从实际接线重排并报告本轮验算/复用次数。
+5. 继续 `advance` 直到 `goal_reached=true`。
+6. `GET /scenarios/{id}` 随时查看实际接线、各 PDU 负载与执行历史。
 
 ## 示例场景（中转必需，6 步）
 
@@ -110,10 +127,13 @@ docker compose up --build
 | POST | `/scenarios` | 录入场景并首次规划 |
 | GET | `/scenarios/{id}` | 当前实际接线、PDU 负载、历史、是否达标 |
 | GET | `/scenarios/{id}/plan` | 查看当前规划与卡点 |
-| POST | `/scenarios/{id}/replan` | 按实际接线重新规划 |
-| POST | `/scenarios/{id}/advance` | 执行下一步并回报成败（失败自动重排） |
+| POST | `/scenarios/{id}/replan` | 按实际接线重新规划（复用已做的功率验算） |
+| POST | `/scenarios/{id}/advance` | 执行下一步并回报成败（失败自动重排，复用验算） |
 | POST | `/scenarios/{id}/actions` | 手动施加拔/插动作（模拟现场偏离）后重排 |
-| POST | `/scenarios/{id}/clear-block` | 解除插口不可用标记后重排 |
+| POST | `/scenarios/{id}/clear-block` | 解除插口不可用标记后重排（复用验算） |
+
+所有重排响应统一返回 `solvable`、`plan`、`blockers`、`state`，
+以及 `power_checks_performed` / `power_checks_reused`。
 | GET | `/health` | 健康检查 |
 
 ## 本地自测（无需 Docker）
@@ -130,3 +150,7 @@ PYTHONPATH=. pytest -q
 - 中转口是全局唯一的一个空闲插口；移动线只能去“自己的目标口或该中转口”。
 - BFS 找到的是动作数最少的方案；未对“同一根线反复插拔”做额外惩罚，但最短路径
   本身会避免无意义绕路。
+- 功率验算缓存挂在**单个场景**上（内存、随场景生命周期释放），进程重启即清空；
+  不跨场景共享，避免不同功率配置互相污染。
+- 纯规划接口 `POST /scenarios/{id}/replan` 与 `GET /scenarios/{id}/plan` 都会报告
+  上一轮规划的验算/复用次数。

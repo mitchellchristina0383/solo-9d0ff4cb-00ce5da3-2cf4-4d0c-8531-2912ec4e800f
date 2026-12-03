@@ -10,6 +10,13 @@
 * 每台服务器至少保留一条线（不允许两路同时拔下）。
 * 移动中的线只允许插入自己的目标插口，或用户指定的那一个空闲中转口。
 * 插入失败按“线仍未接上”处理，调用方携带实际接线重新规划。
+
+功率验算复用
+------------
+规划每次都从“实际接线”出发，但同一场景多轮规划（逐步执行、手动偏离、插入失败、
+解除标记）之间会遇到相同接线上的相同拔插动作。`PlanCache` 以
+“(场景功率配置, 接线状态, 动作)” 为键缓存动作的功率验算结果，跨轮复用；
+缓存按场景功率配置隔离，不同场景即使接线相同也各自计算。
 """
 
 from __future__ import annotations
@@ -46,6 +53,7 @@ class ScenarioSpec:
     # ---- 索引（post_init 构建） ----
     cord_index: dict[str, CordSpec] = field(default_factory=dict, compare=False)
     server_cords: dict[str, list[str]] = field(default_factory=dict, compare=False)
+    power_config: "PowerConfig" = field(default=None, compare=False)  # type: ignore[assignment]
 
     def __post_init__(self) -> None:
         index = {c.cord_id: c for c in self.cords}
@@ -54,6 +62,7 @@ class ScenarioSpec:
             grouped.setdefault(c.server_id, []).append(c.cord_id)
         object.__setattr__(self, "cord_index", index)
         object.__setattr__(self, "server_cords", grouped)
+        object.__setattr__(self, "power_config", PowerConfig.from_spec(self))
 
 
 # ---------------------------------------------------------------------------
@@ -106,15 +115,84 @@ def validate_spec(spec: ScenarioSpec) -> None:
 
     # 初始状态本身必须满足容量约束，否则无解且起点就违规。
     initial = {c.cord_id: c.start for c in spec.cords}
-    overloads = _overloaded_pdus(spec, initial, frozenset())
+    overloads = _overloaded_pdus(spec, initial)
     if overloads:
         detail = "; ".join(f"{pdu} 负载 {load:g} > 上限 {spec.pdus[pdu]:g}" for pdu, load in overloads)
         raise ValidationError(f"初始接线已超出 PDU 上限：{detail}。")
 
 
 # ---------------------------------------------------------------------------
-# 负载计算
+# 功率验算缓存
 # ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class PowerConfig:
+    """场景的功率/容量配置。
+
+    相同接线在不同功率配置下负载不同，因此缓存键包含完整配置：
+    不同场景（哪怕接线形状相同）只要上限或服务器功率不同，就各自计算。
+    """
+    pdus: tuple[tuple[str, float], ...]
+    socket_pdu: tuple[tuple[str, str], ...]
+    server_power: tuple[tuple[str, float], ...]
+
+    @classmethod
+    def from_spec(cls, spec: "ScenarioSpec") -> "PowerConfig":
+        return cls(
+            pdus=tuple(sorted(spec.pdus.items())),
+            socket_pdu=tuple(sorted(spec.socket_pdu.items())),
+            server_power=tuple(sorted(spec.server_power.items())),
+        )
+
+
+class PlanCache:
+    """跨轮规划复用同一接线状态上同一拔插动作的功率验算结果。
+
+    * 键 = 功率配置 + 接线状态 + 动作（插入动作带上目标插口）。
+    * 值 = 该动作的功率验算结论（合法/中文非法原因），不含结构性错误。
+    * 只缓存结论、不改变语义：命中与重算给出的结论完全一致。
+    * ``performed`` / ``reused`` 记录累计次数；每轮规划前后取差值即可得到
+      “本轮实际做了几次拔插功率验算”。
+    """
+
+    def __init__(self) -> None:
+        self._entries: dict[tuple, Optional[str]] = {}
+        self.performed = 0
+        self.reused = 0
+
+    def check_unplug(self, spec: ScenarioSpec, locations: dict[str, str], cord_id: str) -> Optional[str]:
+        err = check_unplug_precheck(spec, locations, cord_id)
+        if err is not None:
+            return err  # 结构性错误（线不存在/未插/会断电），不涉及功率验算。
+        key = ("unplug", spec.power_config, _state_key(locations), cord_id)
+        if key in self._entries:
+            self.reused += 1
+            return self._entries[key]
+        err = check_unplug_power(spec, locations, cord_id)
+        self._entries[key] = err
+        self.performed += 1
+        return err
+
+    def check_plug(
+        self,
+        spec: ScenarioSpec,
+        locations: dict[str, str],
+        cord_id: str,
+        socket_id: str,
+        blocked: frozenset[str] = frozenset(),
+    ) -> Optional[str]:
+        err = check_plug_precheck(spec, locations, cord_id, socket_id, blocked)
+        if err is not None:
+            return err  # 含“插口被标记不可用”：未做功率验算，不计数。
+        key = ("plug", spec.power_config, _state_key(locations), cord_id, socket_id)
+        if key in self._entries:
+            self.reused += 1
+            return self._entries[key]
+        err = check_plug_power(spec, locations, cord_id, socket_id)
+        self._entries[key] = err
+        self.performed += 1
+        return err
+
 
 def cord_contribution(spec: ScenarioSpec, cord_id: str, locations: dict[str, str]) -> float:
     """单根线在当前接线状态下承担的功率。
@@ -140,8 +218,8 @@ def pdu_loads(spec: ScenarioSpec, locations: dict[str, str]) -> dict[str, float]
     return loads
 
 
-def _overloaded_pdus(spec: ScenarioSpec, locations: dict[str, str], blocked: frozenset[str]):
-    """返回超载的 (pdu_id, 实际负载) 列表；blocked 插口不允许插入。"""
+def _overloaded_pdus(spec: ScenarioSpec, locations: dict[str, str]):
+    """返回超载的 (pdu_id, 实际负载) 列表。"""
     loads = pdu_loads(spec, locations)
     return [
         (pdu_id, load)
@@ -154,7 +232,8 @@ def _overloaded_pdus(spec: ScenarioSpec, locations: dict[str, str], blocked: fro
 # 动作合法性
 # ---------------------------------------------------------------------------
 
-def check_unplug(spec: ScenarioSpec, locations: dict[str, str], cord_id: str) -> Optional[str]:
+def check_unplug_precheck(spec: ScenarioSpec, locations: dict[str, str], cord_id: str) -> Optional[str]:
+    """拔线的非功率类前置检查：线存在、当前在线、不会导致整机断电。"""
     cord = spec.cord_index.get(cord_id)
     if cord is None:
         return f"电源线 {cord_id} 不存在。"
@@ -163,9 +242,14 @@ def check_unplug(spec: ScenarioSpec, locations: dict[str, str], cord_id: str) ->
     peers = spec.server_cords[cord.server_id]
     if sum(1 for cid in peers if locations.get(cid) is not None) <= 1:
         return f"服务器 {cord.server_id} 只剩这一条在线电源线，不能拔下（会断电）。"
+    return None
+
+
+def check_unplug_power(spec: ScenarioSpec, locations: dict[str, str], cord_id: str) -> Optional[str]:
+    """拔出后的功率验算：同机另一路承担全额，检查所有 PDU 是否超限。"""
     trial = dict(locations)
     trial[cord_id] = None
-    overloads = _overloaded_pdus(spec, trial, frozenset())
+    overloads = _overloaded_pdus(spec, trial)
     if overloads:
         pdu_id, load = overloads[0]
         return (
@@ -175,13 +259,15 @@ def check_unplug(spec: ScenarioSpec, locations: dict[str, str], cord_id: str) ->
     return None
 
 
-def check_plug(
+def check_plug_precheck(
     spec: ScenarioSpec,
     locations: dict[str, str],
     cord_id: str,
     socket_id: str,
     blocked: frozenset[str] = frozenset(),
 ) -> Optional[str]:
+    """插线的非功率类前置检查：线存在且已拔下、插口存在/未标记/未被占用、
+    且属于该线允许的目标口或中转口。"""
     cord = spec.cord_index.get(cord_id)
     if cord is None:
         return f"电源线 {cord_id} 不存在。"
@@ -204,9 +290,16 @@ def check_plug(
     occupant = next((cid for cid, sock in locations.items() if sock == socket_id), None)
     if occupant is not None:
         return f"插口 {socket_id} 已被电源线 {occupant} 占用。"
+    return None
+
+
+def check_plug_power(
+    spec: ScenarioSpec, locations: dict[str, str], cord_id: str, socket_id: str
+) -> Optional[str]:
+    """插入后的功率验算：把线接到目标插口，检查所有 PDU 是否超限。"""
     trial = dict(locations)
     trial[cord_id] = socket_id
-    overloads = _overloaded_pdus(spec, trial, blocked)
+    overloads = _overloaded_pdus(spec, trial)
     if overloads:
         pdu_id, load = overloads[0]
         return (
@@ -216,7 +309,44 @@ def check_plug(
     return None
 
 
-def _legal_actions(spec: ScenarioSpec, locations: dict[str, str], blocked: frozenset[str]):
+def check_unplug(
+    spec: ScenarioSpec,
+    locations: dict[str, str],
+    cord_id: str,
+    cache: Optional[PlanCache] = None,
+) -> Optional[str]:
+    """拔线合法性：前置检查 + 功率验算（可经 cache 复用）。"""
+    err = check_unplug_precheck(spec, locations, cord_id)
+    if err is not None:
+        return err
+    if cache is not None:
+        return cache.check_unplug(spec, locations, cord_id)
+    return check_unplug_power(spec, locations, cord_id)
+
+
+def check_plug(
+    spec: ScenarioSpec,
+    locations: dict[str, str],
+    cord_id: str,
+    socket_id: str,
+    blocked: frozenset[str] = frozenset(),
+    cache: Optional[PlanCache] = None,
+) -> Optional[str]:
+    """插线合法性：前置检查 + 功率验算（可经 cache 复用）。"""
+    err = check_plug_precheck(spec, locations, cord_id, socket_id, blocked)
+    if err is not None:
+        return err
+    if cache is not None:
+        return cache.check_plug(spec, locations, cord_id, socket_id, blocked)
+    return check_plug_power(spec, locations, cord_id, socket_id)
+
+
+def _legal_actions(
+    spec: ScenarioSpec,
+    locations: dict[str, str],
+    blocked: frozenset[str],
+    cache: Optional[PlanCache] = None,
+):
     """生成合法后继动作，顺序固定以保证结果确定：先拔后插、目标优先于中转。"""
     actions = []
     # 拔：只拔本次待移动的线，按线 ID 排序
@@ -226,7 +356,7 @@ def _legal_actions(spec: ScenarioSpec, locations: dict[str, str], blocked: froze
             continue
         if locations.get(cord_id) is None:
             continue
-        if check_unplug(spec, locations, cord_id) is None:
+        if check_unplug(spec, locations, cord_id, cache) is None:
             actions.append({"type": "unplug", "cord": cord_id})
     # 插：目标插口优先，其次中转口
     for cord_id in sorted(cid for cid, sock in locations.items() if sock is None):
@@ -235,7 +365,7 @@ def _legal_actions(spec: ScenarioSpec, locations: dict[str, str], blocked: froze
         if spec.transit is not None and spec.transit != cord.target:
             candidates.append(spec.transit)
         for socket_id in candidates:
-            if check_plug(spec, locations, cord_id, socket_id, blocked) is None:
+            if check_plug(spec, locations, cord_id, socket_id, blocked, cache) is None:
                 actions.append({"type": "plug", "cord": cord_id, "socket": socket_id})
     return actions
 
@@ -265,7 +395,13 @@ def _state_key(locations: dict[str, str]) -> tuple:
 # BFS 规划与卡点诊断
 # ---------------------------------------------------------------------------
 
-def _diagnose(spec: ScenarioSpec, start: dict[str, str], explored: set[tuple], blocked: frozenset[str]) -> list[str]:
+def _diagnose(
+    spec: ScenarioSpec,
+    start: dict[str, str],
+    explored: set[tuple],
+    blocked: frozenset[str],
+    cache: Optional[PlanCache] = None,
+) -> list[str]:
     """BFS 失败后给出人类可读的卡点说明。"""
     reasons: list[str] = []
 
@@ -281,7 +417,7 @@ def _diagnose(spec: ScenarioSpec, start: dict[str, str], explored: set[tuple], b
     for cord in spec.cords:
         if not cord.moving or start.get(cord.cord_id) is None:
             continue
-        err = check_unplug(spec, start, cord.cord_id)
+        err = check_unplug(spec, start, cord.cord_id, cache)
         if err is not None:
             reasons.append(f"电源线 {cord.cord_id} 无法拔下：{err}")
 
@@ -306,7 +442,7 @@ def _diagnose(spec: ScenarioSpec, start: dict[str, str], explored: set[tuple], b
                 sub.append(f"目标插口 {cord.target} 初始被 {occupant} 占用")
             # 容量分析：构造“线已在目标”的假想状态测一次
             trial = {c.cord_id: (c.target if c.moving else c.start) for c in spec.cords}
-            overloads = _overloaded_pdus(spec, trial, blocked)
+            overloads = _overloaded_pdus(spec, trial)
             if overloads:
                 pdu_id, load = overloads[0]
                 sub.append(
@@ -323,11 +459,18 @@ def _diagnose(spec: ScenarioSpec, start: dict[str, str], explored: set[tuple], b
     if spec.transit is not None:
         transit_used = any(
             sock == spec.transit
-            for key in explored
-            for _cid, sock in key
+            for state_key in explored
+            for _cid, sock in state_key
         )
         if not transit_used:
-            reasons.append(f"中转口 {spec.transit} 在任何合法状态下都无法被使用（可能受 PDU 容量限制）。")
+            if spec.transit in blocked:
+                reasons.append(
+                    f"中转口 {spec.transit} 此前插入失败被标记为不可用，需先解除标记。"
+                )
+            else:
+                reasons.append(
+                    f"中转口 {spec.transit} 在任何合法状态下都无法被使用（可能受 PDU 容量限制）。"
+                )
     else:
         reasons.append("未指定空闲中转口：若目标插口被占用且无法直接腾挪，则不存在可行顺序。")
 
@@ -339,11 +482,44 @@ def _diagnose(spec: ScenarioSpec, start: dict[str, str], explored: set[tuple], b
     return reasons
 
 
-def make_plan(spec: ScenarioSpec, current: dict[str, str], blocked: frozenset[str] = frozenset()):
-    """从当前实际接线出发做 BFS，返回 (步骤列表, 诊断信息)。
+def make_plan_detailed(
+    spec: ScenarioSpec,
+    current: dict[str, str],
+    blocked: frozenset[str] = frozenset(),
+    cache: Optional[PlanCache] = None,
+) -> tuple[list[dict], Optional[list[str]], int, int]:
+    """从当前实际接线出发做 BFS。
 
+    返回 (步骤列表, 诊断信息, 本轮实际功率验算次数, 本轮复用次数)。
     成功时诊断信息为 None；失败时步骤列表为空，诊断信息为中文卡点列表。
+    每次调用都从 ``current``（实际接线）出发；传入同一 ``cache`` 时，
+    搜索途中遇到的相同接线/相同拔插动作会复用此前的功率验算。
     """
+    if cache is None:
+        cache = PlanCache()
+    performed_before = cache.performed
+    reused_before = cache.reused
+    steps, blockers = _search(spec, current, blocked, cache)
+    return steps, blockers, cache.performed - performed_before, cache.reused - reused_before
+
+
+def make_plan(
+    spec: ScenarioSpec,
+    current: dict[str, str],
+    blocked: frozenset[str] = frozenset(),
+    cache: Optional[PlanCache] = None,
+) -> tuple[list[dict], Optional[list[str]]]:
+    """兼容接口：只返回 (步骤列表, 诊断信息)。"""
+    steps, blockers, _performed, _reused = make_plan_detailed(spec, current, blocked, cache)
+    return steps, blockers
+
+
+def _search(
+    spec: ScenarioSpec,
+    current: dict[str, str],
+    blocked: frozenset[str],
+    cache: PlanCache,
+) -> tuple[list[dict], Optional[list[str]]]:
     start = dict(current)
     if _is_goal(spec, start):
         return [], None
@@ -356,7 +532,7 @@ def make_plan(spec: ScenarioSpec, current: dict[str, str], blocked: frozenset[st
     while queue:
         state = queue.popleft()
         explored_count += 1
-        for action in _legal_actions(spec, state, blocked):
+        for action in _legal_actions(spec, state, blocked, cache):
             nxt = _apply(state, action)
             key = _state_key(nxt)
             if key in parents:
@@ -376,7 +552,7 @@ def make_plan(spec: ScenarioSpec, current: dict[str, str], blocked: frozenset[st
             queue.append(nxt)
 
     explored = set(parents.keys())
-    return [], _diagnose(spec, start, explored, blocked) + [f"共探索 {explored_count} 个状态。"]
+    return [], _diagnose(spec, start, explored, blocked, cache) + [f"共探索 {explored_count} 个状态。"]
 
 
 def _render_steps(spec: ScenarioSpec, start: dict[str, str], actions: list[dict]) -> list[dict]:
@@ -384,7 +560,6 @@ def _render_steps(spec: ScenarioSpec, start: dict[str, str], actions: list[dict]
     state = dict(start)
     steps = []
     for index, action in enumerate(actions, start=1):
-        before = pdu_loads(spec, state)
         state = _apply(state, action)
         loads = pdu_loads(spec, state)
         cord = spec.cord_index[action["cord"]]

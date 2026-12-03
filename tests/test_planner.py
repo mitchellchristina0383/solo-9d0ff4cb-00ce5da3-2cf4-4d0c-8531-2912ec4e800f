@@ -7,11 +7,13 @@ import pytest
 
 from app.planner import (
     CordSpec,
+    PlanCache,
     ScenarioSpec,
     ValidationError,
     check_plug,
     check_unplug,
     make_plan,
+    make_plan_detailed,
     pdu_loads,
     validate_spec,
 )
@@ -322,3 +324,77 @@ def test_already_at_goal_yields_empty_plan():
     validate_spec(spec)
     steps, blockers = make_plan(spec, {c.cord_id: c.start for c in spec.cords})
     assert blockers is None and steps == []
+
+
+# ---------------------------------------------------------------------------
+# 功率验算复用：同一接线/动作跨轮命中，不同功率配置各自计算
+# ---------------------------------------------------------------------------
+
+def test_plan_cache_reuses_power_checks_on_identical_state():
+    spec = build_transit_spec()
+    start = {c.cord_id: c.start for c in spec.cords}
+    cache = PlanCache()
+
+    steps1, blockers1, performed1, reused1 = make_plan_detailed(spec, start, frozenset(), cache)
+    assert blockers1 is None and len(steps1) == 6
+    assert performed1 > 0 and reused1 == 0
+    # 首轮全部重算：每个被检查的动作恰好计一次（同一动作在搜索中只查一次）
+    assert cache.performed == performed1
+
+    steps2, blockers2, performed2, reused2 = make_plan_detailed(spec, start, frozenset(), cache)
+    assert blockers2 is None
+    assert steps2 == steps1
+    assert performed2 == 0          # 同一接线同一动作全部命中复用
+    assert reused2 > 0
+    assert cache.performed == performed1
+
+    # 从实际接线推进后再规划（全新起点），已遇到过的状态/动作仍复用
+    cache.performed = 0
+    unplugged = dict(start)
+    unplugged["s1-moving"] = None
+    steps3, blockers3, performed3, reused3 = make_plan_detailed(spec, unplugged, frozenset(), cache)
+    assert blockers3 is None and len(steps3) == 5
+    assert reused3 > 0
+    assert performed3 < performed1  # 只需补算首轮未出现过的状态
+
+
+def test_plan_cache_keeps_configs_separate():
+    tight = build_transit_spec(la=1000.0, lb=1250.0)
+    loose = build_transit_spec(la=1100.0, lb=1250.0)  # 仅 A 上限不同
+    starts = [{c.cord_id: c.start for c in spec.cords} for spec in (tight, loose)]
+    cache = PlanCache()
+
+    steps_tight, _, performed_tight, reused_tight = make_plan_detailed(
+        tight, starts[0], frozenset(), cache
+    )
+    assert performed_tight > 0 and reused_tight == 0
+
+    steps_loose, _, performed_loose, reused_loose = make_plan_detailed(
+        loose, starts[1], frozenset(), cache
+    )
+    # 接线相同但 A 上限不同：不能复用另一配置的验算结论
+    assert reused_loose == 0
+    assert performed_loose > 0
+    assert steps_tight and steps_loose  # 两者均可解，且各自按自己的配置计算
+
+
+def test_plan_cache_without_cache_is_per_plan():
+    """不传 cache 时每轮独立计算，结果与共享 cache 时一致。"""
+    spec = build_transit_spec()
+    start = {c.cord_id: c.start for c in spec.cords}
+    steps_plain, blockers_plain = make_plan(spec, start)
+    cache = PlanCache()
+    steps_cached, blockers_cached, _, _ = make_plan_detailed(spec, start, frozenset(), cache)
+    assert blockers_plain is None and blockers_cached is None
+    assert steps_plain == steps_cached
+
+
+def test_plan_cache_reuse_does_not_change_unsolvable_diagnosis():
+    spec = build_transit_spec(la=700.0, lb=1400.0)
+    start = {c.cord_id: c.start for c in spec.cords}
+    cache = PlanCache()
+    steps1, blockers1, _, _ = make_plan_detailed(spec, start, frozenset(), cache)
+    steps2, blockers2, performed2, reused2 = make_plan_detailed(spec, start, frozenset(), cache)
+    assert steps1 == steps2 == []
+    assert blockers1 == blockers2
+    assert performed2 == 0 and reused2 > 0
